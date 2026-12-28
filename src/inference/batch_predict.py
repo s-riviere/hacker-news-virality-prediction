@@ -1,0 +1,113 @@
+import json
+from pathlib import Path
+import joblib
+import numpy as np
+import pandas as pd
+
+
+def _resolve_model_artifact(models_dir: Path, explicit_path: str | None = None) -> tuple[str, Path]:
+    if explicit_path:
+        path = Path(explicit_path)
+        return path.stem, path
+
+    comparison_path = models_dir / "comparison.json"
+    if comparison_path.exists():
+        summary = json.loads(comparison_path.read_text(encoding="utf-8"))
+        best_name = summary.get("best_model")
+        if best_name:
+            candidate = models_dir / f"{best_name}.joblib"
+            if candidate.exists():
+                return str(best_name), candidate
+
+    for fallback_name in ("xgboost", "mlp"):
+        candidate = models_dir / f"{fallback_name}.joblib"
+        if candidate.exists():
+            return fallback_name, candidate
+
+    baseline_path = Path("artifacts/baseline_logreg.joblib")
+    if baseline_path.exists():
+        return "baseline_logreg", baseline_path
+
+    raise FileNotFoundError("No trained model artifact found.")
+
+
+def run_batch_inference(
+    input_path: str = "data/processed/hn_features.parquet",
+    models_dir: str = "artifacts/models",
+    output_dir: str = "artifacts/predictions",
+    model_path: str | None = None,
+    lookback_hours: int = 24,
+    max_rows: int = 500,
+) -> Path:
+    df = pd.read_parquet(Path(input_path)).copy()
+    df = df.sort_values("created_at_i").reset_index(drop=True)
+
+    # Filter to the most recent time window when timestamps are available
+    if "created_at_i" in df.columns and len(df) > 0:
+        max_ts = int(df["created_at_i"].max())
+        cutoff_ts = max_ts - lookback_hours * 3600
+        recent_df = df[df["created_at_i"] >= cutoff_ts].copy()
+        if recent_df.empty:
+            recent_df = df.tail(max_rows).copy()
+        elif len(recent_df) > max_rows:
+            recent_df = recent_df.tail(max_rows).copy()
+    else:
+        recent_df = df.tail(max_rows).copy()
+
+    model_name, artifact_path = _resolve_model_artifact(Path(models_dir), model_path)
+    bundle = joblib.load(artifact_path)
+    pipeline = bundle["pipeline"]
+    feature_cols: list[str] = bundle["features"]
+    threshold = float(bundle.get("metrics", {}).get("best_threshold", 0.5))
+
+    # Align features so inference never crashes if a column is missing
+    X_infer = pd.DataFrame(index=recent_df.index)
+    for col in feature_cols:
+        if col in recent_df.columns:
+            X_infer[col] = recent_df[col]
+        else:
+            X_infer[col] = np.nan
+
+    probs = pipeline.predict_proba(X_infer)[:, 1]
+    preds = (probs >= threshold).astype(int)
+
+    keep_cols = [
+        c
+        for c in ("object_id", "created_at_i", "title", "domain", "points", "num_comments", "target_viral")
+        if c in recent_df.columns
+    ]
+    ranked = recent_df[keep_cols].copy()
+    ranked["model_name"] = model_name
+    ranked["viral_probability"] = probs
+    ranked["predicted_viral"] = preds
+    ranked = ranked.sort_values("viral_probability", ascending=False).reset_index(drop=True)
+    ranked["rank"] = ranked.index + 1
+
+    out_dir = Path(output_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    parquet_out = out_dir / "latest_predictions.parquet"
+    csv_out = out_dir / "latest_predictions.csv"
+    summary_out = out_dir / "latest_summary.json"
+
+    ranked.to_parquet(parquet_out, index=False)
+    ranked.to_csv(csv_out, index=False)
+
+    summary = {
+        "model_name": model_name,
+        "artifact_path": str(artifact_path),
+        "threshold": threshold,
+        "rows_scored": int(len(ranked)),
+        "predicted_viral_count": int(preds.sum()),
+        "top_story": ranked.iloc[0]["title"] if len(ranked) > 0 and "title" in ranked.columns else None,
+        "top_probability": float(ranked.iloc[0]["viral_probability"]) if len(ranked) > 0 else None,
+    }
+    summary_out.write_text(json.dumps(summary, indent=2), encoding="utf-8")
+
+    print(f"Scored {len(ranked)} rows using {model_name} (threshold={threshold:.2f}).")
+    print(f"Saved ranking to {parquet_out} and {csv_out}.")
+    return parquet_out
+
+
+if __name__ == "__main__":
+    run_batch_inference()
