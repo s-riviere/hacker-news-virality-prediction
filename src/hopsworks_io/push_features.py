@@ -69,5 +69,55 @@ def push_feature_group(
     return fg
 
 
+def upsert_dataframe(
+    df: pd.DataFrame,
+    fg_name: str,
+    fg_version: int = 1,
+    primary_key: list[str] | None = None,
+    event_time: str = "created_at_i",
+    description: str = "",
+    batch_size: int = 5000,
+    online_enabled: bool = False,
+):
+    """Normalize types, deduplicate, and upsert a DataFrame into a Hopsworks Feature Group."""
+    if primary_key is None:
+        primary_key = ["object_id"]
+
+    if df.empty:
+        return None
+
+    clean_df = df.copy()
+    clean_df.columns = [col.lower() for col in clean_df.columns]
+    clean_df["object_id"] = clean_df["object_id"].astype(str)
+    clean_df[event_time] = clean_df[event_time].astype("int64")
+    clean_df = clean_df.drop_duplicates(subset=primary_key).dropna(
+        subset=primary_key + [event_time]
+    )
+
+    project = connect_hopsworks()
+    fs = project.get_feature_store()
+
+    fg = fs.get_or_create_feature_group(
+        name=fg_name,
+        version=fg_version,
+        primary_key=primary_key,
+        event_time=event_time,
+        online_enabled=online_enabled,
+        description=description,
+    )
+
+    total_rows = len(clean_df)
+    for start in range(0, total_rows, batch_size):
+        batch = clean_df.iloc[start : start + batch_size]
+        fg.insert(batch, write_options={"wait_for_job": True})
+        print(
+            f"Upserted batch {start}-{start + len(batch)} / {total_rows} "
+            f"into {fg_name} (v{fg_version})."
+        )
+
+    return fg
+
+
+
 if __name__ == "__main__":
     push_feature_group()
