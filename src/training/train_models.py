@@ -10,6 +10,8 @@ from sklearn.neural_network import MLPClassifier
 from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import StandardScaler
 from xgboost import XGBClassifier
+from src.features.feature_pipeline import fit_transform_tfidf, transform_tfidf
+from src.training.train_baseline import load_features_from_hopsworks
 
 
 def _tune_threshold(y_true: np.ndarray, probs: np.ndarray) -> tuple[float, float]:
@@ -33,21 +35,46 @@ def _measure_latency_ms(pipeline: Pipeline, X: pd.DataFrame, repeats: int = 5) -
 
 
 def train_and_compare(
-    input_path: str = "data/processed/hn_features.parquet",
+    fg_name: str = "hn_story_features",
+    fg_version: int = 1,
     output_dir: str = "artifacts/models",
     train_ratio: float = 0.70,
     val_ratio: float = 0.15,
+    tfidf_max_features: int = 64,
 ) -> dict[str, dict[str, float]]:
-    df = pd.read_parquet(Path(input_path)).copy()
+    df = load_features_from_hopsworks(fg_name=fg_name, fg_version=fg_version).copy()
     df = df.sort_values("created_at_i").reset_index(drop=True)
-
-    target_col = "target_viral"
-    drop_cols = {"object_id", "created_at_i", "title", "domain", "points", "num_comments", target_col}
-    feature_cols = [c for c in df.columns if c not in drop_cols]
 
     n = len(df)
     train_end = int(n * train_ratio)
     val_end = int(n * (train_ratio + val_ratio))
+
+    out_dir = Path(output_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    # Fit TF-IDF strictly on the training split to prevent leakage from val/test
+    tfidf_cols = [f"tfidf_{i}" for i in range(tfidf_max_features)]
+    has_all_tfidf = set(tfidf_cols).issubset(df.columns)
+    vectorizer_path = out_dir / "tfidf_vectorizer.joblib"
+
+    if "title" in df.columns:
+        titles = df["title"].fillna("")
+        train_tfidf_df, vectorizer = fit_transform_tfidf(
+            train_titles=titles.iloc[:train_end],
+            all_titles=titles,
+            max_features=tfidf_max_features,
+            save_path=vectorizer_path,
+        )
+        # Replace stale TF-IDF columns if present so the persisted vectorizer matches
+        df = df.drop(columns=[c for c in tfidf_cols if c in df.columns])
+        df = pd.concat([df, train_tfidf_df], axis=1)
+    elif has_all_tfidf:
+        # Fallback if titles were omitted from the feature group
+        _ = transform_tfidf
+
+    target_col = "target_viral"
+    drop_cols = {"object_id", "created_at_i", "title", "domain", "points", "num_comments", target_col}
+    feature_cols = [c for c in df.columns if c not in drop_cols]
 
     X_train = df.iloc[:train_end][feature_cols]
     y_train = df.iloc[:train_end][target_col].astype(int).to_numpy()
@@ -101,9 +128,6 @@ def train_and_compare(
         ),
     }
 
-    out_dir = Path(output_dir)
-    out_dir.mkdir(parents=True, exist_ok=True)
-
     results: dict[str, dict[str, float]] = {}
     best_name = ""
     best_val_pr = -1.0
@@ -130,7 +154,12 @@ def train_and_compare(
         results[name] = metrics
 
         joblib.dump(
-            {"pipeline": pipeline, "features": feature_cols, "metrics": metrics},
+            {
+                "pipeline": pipeline,
+                "features": feature_cols,
+                "metrics": metrics,
+                "vectorizer_artifact": vectorizer_path.name if vectorizer_path.exists() else None,
+            },
             out_dir / f"{name}.joblib",
         )
 

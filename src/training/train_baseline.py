@@ -1,21 +1,33 @@
-from pathlib import Path
+import pandas as pd
 import joblib
 import numpy as np
-import pandas as pd
+from pathlib import Path
+from sklearn.pipeline import Pipeline
 from sklearn.impute import SimpleImputer
+from sklearn.preprocessing import StandardScaler
 from sklearn.linear_model import LogisticRegression
 from sklearn.metrics import average_precision_score, f1_score, roc_auc_score
-from sklearn.pipeline import Pipeline
-from sklearn.preprocessing import StandardScaler
+from src.hopsworks_io.push_features import connect_hopsworks
+
+
+def load_features_from_hopsworks(fg_name: str = "hn_story_features", fg_version: int = 1) -> pd.DataFrame:
+    """Read historical features from Hopsworks Feature Store."""
+    project = connect_hopsworks()
+    fs = project.get_feature_store()
+    fg = fs.get_feature_group(name=fg_name, version=fg_version)
+    df = fg.read()
+    df.columns = [c.lower() for c in df.columns]
+    return df
 
 
 def train_baseline(
-    input_path: str = "data/processed/hn_features.parquet",
+    fg_name: str = "hn_story_features",
+    fg_version: int = 1,
     model_output_path: str = "artifacts/baseline_logreg.joblib",
     train_ratio: float = 0.70,
     val_ratio: float = 0.15,
 ) -> dict[str, float]:
-    df = pd.read_parquet(Path(input_path)).copy()
+    df = load_features_from_hopsworks(fg_name=fg_name, fg_version=fg_version).copy()
 
     # Enforce strict chronological order before splitting
     df = df.sort_values("created_at_i").reset_index(drop=True)
