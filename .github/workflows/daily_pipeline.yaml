@@ -1,0 +1,46 @@
+name: Daily HN Virality Pipeline
+
+on:
+  schedule:
+    # Run daily at 06:00 UTC
+    - cron: "0 6 * * *"
+  workflow_dispatch:
+    inputs:
+      maturity_hours:
+        description: "Maturity window in hours"
+        required: false
+        default: "24"
+
+permissions:
+  contents: read
+
+jobs:
+  daily-pipeline:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    env:
+      MATURITY_HOURS: ${{ github.event.inputs.maturity_hours || '24' }}
+      TARGET_THRESHOLD: "100"
+      MODEL_NAME: "hn_virality_model"
+      HOPSWORKS_API_KEY: ${{ secrets.HOPSWORKS_API_KEY }}
+      HOPSWORKS_PROJECT: ${{ secrets.HOPSWORKS_PROJECT }}
+      HOPSWORKS_HOST: ${{ secrets.HOPSWORKS_HOST }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: "pip"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install .
+
+      - name: Run daily ingestion, inference, and ground-truth upsert
+        run: python -m src.pipeline.daily_job
